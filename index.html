@@ -132,6 +132,8 @@ kbd{background:rgba(255,255,255,.08);border:1px solid var(--line);border-bottom-
   <label class="set">Scroll speed<input type="range" id="sSpeed" min="0.5" max="2" step="0.05"><output id="oSpeed"></output></label>
   <label class="set">Audio offset<input type="range" id="sOffset" min="-200" max="200" step="1"><output id="oOffset"></output></label>
   <p class="fine" style="margin-top:-4px">Hitting late on average? Raise the offset. Early? Lower it.</p>
+  <label class="set">Lyrics timing<input type="range" id="sLyrOff" min="-5" max="5" step="0.1"><output id="oLyrOff"></output></label>
+  <p class="fine" style="margin-top:-4px">Lyrics out of step with the song? Raise this to show them later, lower to show them earlier.</p>
   <label class="set">Music volume<input type="range" id="sVol" min="0" max="100" step="1"><output id="oVol"></output></label>
   <label class="chk"><input type="checkbox" id="sHit"> Hit sounds</label>
   <label class="chk"><input type="checkbox" id="sFx"> Visual effects (particles, spectrum)</label>
@@ -686,7 +688,7 @@ const AN = (() => {
   /* ---------- settings ---------- */
   const DEFAULTS = () => ({
     keys: [{ code: 'KeyD', label: 'D' }, { code: 'KeyF', label: 'F' }, { code: 'KeyJ', label: 'J' }, { code: 'KeyK', label: 'K' }],
-    speed: 1, offsetMs: 0, volume: 80, hitSounds: true, effects: true, noFail: false, lyrics: true
+    speed: 1, offsetMs: 0, volume: 80, hitSounds: true, effects: true, noFail: false, lyrics: true, lyricOffset: 0
   });
   function loadSettings() {
     const d = DEFAULTS();
@@ -698,6 +700,7 @@ const AN = (() => {
         if (typeof o.speed === 'number') d.speed = clamp(o.speed, 0.5, 2);
         if (typeof o.offsetMs === 'number') d.offsetMs = clamp(Math.round(o.offsetMs), -200, 200);
         if (typeof o.volume === 'number') d.volume = clamp(o.volume, 0, 100);
+        if (typeof o.lyricOffset === 'number') d.lyricOffset = clamp(Math.round(o.lyricOffset * 10) / 10, -5, 5);
         for (const k of ['hitSounds', 'effects', 'noFail', 'lyrics']) if (typeof o[k] === 'boolean') d[k] = o[k];
       }
     } catch (e) { /* ignore */ }
@@ -833,10 +836,30 @@ const AN = (() => {
       if (!Array.isArray(arr)) return null;
       const ok = arr.filter(x => x && typeof x.syncedLyrics === 'string' && x.syncedLyrics.trim() && !x.instrumental)
         .map(x => ({ x, d: typeof x.duration === 'number' ? Math.abs(x.duration - duration) : 99 })).sort((a, b) => a.d - b.d);
-      if (!ok.length || ok[0].d > 12) return null;
+      if (!ok.length || ok[0].d > 6) return null;
       const lines = parseLRC(ok[0].x.syncedLyrics);
       return lines.length >= 3 ? { lines, label: `${ok[0].x.artistName || ''} – ${ok[0].x.trackName || ''}`.replace(/^ – /, '') } : null;
     } catch (e) { return null; } finally { clearTimeout(to); }
+  }
+  function alignLyrics(lines) {
+    const A = S.A; if (!A) return 0;
+    let on = A.hits.filter(h => (h.sources.includes('vocal') || h.sources.includes('lead')) && h.strength >= 1).map(h => h.t);
+    if (on.length < 8) on = A.strongHits.map(h => h.t);
+    on.sort((a, b) => a - b);
+    const used = lines.filter(l => l.text); if (used.length < 4 || on.length < 4) return 0;
+    const score = sh => {
+      let sc = 0;
+      for (const l of used) {
+        const t = l.t + sh; let lo = 0, hi = on.length;
+        while (lo < hi) { const m = (lo + hi) >> 1; if (on[m] < t) lo = m + 1; else hi = m; }
+        const d = Math.min(lo < on.length ? on[lo] - t : 9, lo > 0 ? t - on[lo - 1] : 9);
+        if (d < 0.35) sc += 1 - d / 0.35;
+      }
+      return sc;
+    };
+    const base = score(0); let best = 0, bs = base;
+    for (let k = -160; k <= 160; k++) { const sh = k * 0.05, v = score(sh); if (v > bs) { bs = v; best = sh; } }
+    return (best !== 0 && bs >= base * 1.3 && bs >= 0.25 * used.length) ? Math.round(best * 100) / 100 : 0;
   }
   let lyrToken = 0;
   async function lookupLyrics(queries, duration) {
@@ -846,7 +869,11 @@ const AN = (() => {
     for (const q of queries) {
       const res = await lrclibSearch(q, duration);
       if (tok !== lyrToken) return;
-      if (res) { S.lyrics = res; setLyrStatus('Lyrics found: ' + res.label); return; }
+      if (res) {
+        res.shift = alignLyrics(res.lines); S.lyrics = res;
+        setLyrStatus('Lyrics found: ' + res.label + (res.shift ? ` (auto-aligned ${res.shift > 0 ? '+' : ''}${res.shift.toFixed(2)} s)` : ''));
+        return;
+      }
     }
     if (tok === lyrToken) setLyrStatus('No synced lyrics found. Edit the title below and search again.');
   }
@@ -1223,7 +1250,7 @@ const AN = (() => {
         g.globalAlpha = 1;
       }
     }
-    drawLyrics(t, fs, m);
+    drawLyrics(t, fs, m, dt);
     if (S.state === 'countdown') {
       const rem = 3 - (performance.now() - S.countdownStart) / 1000;
       g.fillStyle = 'rgba(0,0,0,0.35)'; g.fillRect(0, 0, W, H);
@@ -1243,35 +1270,46 @@ const AN = (() => {
     if (cur) out.push(cur);
     return out;
   }
-  function drawLyrics(t, fs, m) {
+  function drawLyrics(t, fs, m, dt) {
     const Ly = S.lyrics; if (!Ly || !S.settings.lyrics) return;
-    const lines = Ly.lines; let lo = 0, hi = lines.length;
-    while (lo < hi) { const mid = (lo + hi) >> 1; if (lines[mid].t <= t + 0.05) lo = mid + 1; else hi = mid; }
-    const cur = lo - 1;
+    if (!Ly.disp) Ly.disp = Ly.lines.filter(l => l.text);
+    const D = Ly.disp; if (!D.length) return;
+    const tt = t - (Ly.shift || 0) - S.settings.lyricOffset + 0.05;
+    let lo = 0, hi = D.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (D[mid].t <= tt) lo = mid + 1; else hi = mid; }
+    const target = lo - 1;                       // -1 = before first line
+    if (Ly.pos === undefined || Math.abs(Ly.pos - target) > 6) Ly.pos = target;
+    Ly.pos += (target - Ly.pos) * (1 - Math.exp(-dt * 7));
+    const pos = Ly.pos;
+    // fade everything out during long instrumental gaps
+    let gapFade = 1;
+    if (target >= 0) { const nextT = target + 1 < D.length ? D[target + 1].t : Infinity, since = tt - D[target].t; if (since > 6 && nextT - tt > 2) gapFade = clamp(1 - (since - 6) / 2, 0, 1); }
+    if (gapFade <= 0) return;
     const sideX = L.cx + 2 * L.laneW + Math.max(26, L.laneW * 0.3), avail = L.W - sideX - m;
-    const nextIdx = []; for (let i = Math.max(0, cur + 1); i < lines.length && nextIdx.length < 3; i++) if (lines[i].text) nextIdx.push(i);
-    let prevI = -1; for (let i = cur - (cur >= 0 && lines[cur].text ? 1 : 0); i >= 0; i--) if (lines[i].text) { prevI = i; break; }
-    const curText = cur >= 0 ? lines[cur].text : '';
-    g.textAlign = 'left'; g.textBaseline = 'top'; g.lineJoin = 'round';
-    const item = (text, x, y, size, alpha, maxW) => {
-      g.font = `700 ${size}px "Segoe UI",system-ui,sans-serif`;
-      const ws = wrapText(text, maxW);
+    g.textBaseline = 'top'; g.lineJoin = 'round';
+    const drawLine = (text, x, y, size, alpha, maxW, align) => {
+      if (alpha <= 0.02) return;
+      g.font = `700 ${size}px "Segoe UI",system-ui,sans-serif`; g.textAlign = align;
+      const ws = wrapText(text, maxW).slice(0, 3);
       for (const w of ws) {
         g.globalAlpha = alpha; g.strokeStyle = 'rgba(0,0,0,.65)'; g.lineWidth = 4; g.strokeText(w, x, y);
-        g.fillStyle = alpha > 0.9 ? '#fff' : '#cfd3ff'; g.fillText(w, x, y); y += size * 1.25;
+        g.fillStyle = alpha > 0.85 ? '#fff' : '#cfd3ff'; g.fillText(w, x, y); y += size * 1.22;
       }
-      return y;
     };
     if (avail >= 220) {
-      let y = L.H * 0.3;
-      if (prevI >= 0) y = item(lines[prevI].text, sideX, y, fs * 0.72, 0.32, avail) + fs * 0.3;
-      if (curText) y = item(curText, sideX, y, fs * 1.0, 1, avail) + fs * 0.3; else y += fs * 0.6;
-      for (let k = 0; k < nextIdx.length; k++) y = item(lines[nextIdx[k]].text, sideX, y, fs * 0.72, k === 0 ? 0.55 : 0.3, avail) + fs * 0.3;
-    } else if (curText) {
-      const maxW = L.W - 2 * m; g.textAlign = 'center';
-      g.font = `700 ${fs * 0.75}px "Segoe UI",system-ui,sans-serif`;
-      const ws = wrapText(curText, maxW).slice(0, 2); let y = 14;
-      for (const w of ws) { g.globalAlpha = 0.95; g.strokeStyle = 'rgba(0,0,0,.7)'; g.lineWidth = 4; g.strokeText(w, L.W / 2, y); g.fillStyle = '#fff'; g.fillText(w, L.W / 2, y); y += fs * 0.95; }
+      const slot = fs * 3.0, baseY = L.H * 0.34;
+      for (let i = Math.max(0, Math.floor(pos) - 2); i <= Math.min(D.length - 1, Math.ceil(pos) + 4); i++) {
+        const d = i - pos, ad = Math.abs(d);
+        const k = clamp(1 - ad, 0, 1), size = fs * (0.7 + 0.3 * k);
+        let alpha = ad < 1 ? 0.45 + 0.55 * k : clamp(0.45 - (ad - 1) * 0.15, 0.12, 0.45);
+        if (d < -1.5) alpha *= clamp(1 - (-d - 1.5) * 2, 0, 1);
+        if (pos < 0 && i === 0) alpha = Math.min(alpha, 0.45);
+        drawLine(D[i].text, sideX, baseY + d * slot, size, alpha * gapFade, avail, 'left');
+      }
+    } else {
+      const maxW = L.W - 2 * m, a = Math.floor(pos), f = pos - a, off = fs * 0.7;
+      if (a >= 0 && a < D.length) drawLine(D[a].text, L.W / 2, 14 - f * off, fs * 0.75, (1 - f) * gapFade, maxW, 'center');
+      if (a + 1 >= 0 && a + 1 < D.length) drawLine(D[a + 1].text, L.W / 2, 14 + (1 - f) * off, fs * 0.75, f * gapFade, maxW, 'center');
     }
     g.globalAlpha = 1; g.textAlign = 'left';
   }
@@ -1347,7 +1385,7 @@ const AN = (() => {
     $('sSpeed').value = s.speed; $('oSpeed').textContent = '×' + s.speed.toFixed(2);
     $('sOffset').value = s.offsetMs; $('oOffset').textContent = (s.offsetMs > 0 ? '+' : '') + s.offsetMs + ' ms';
     $('sVol').value = s.volume; $('oVol').textContent = s.volume + '%';
-    $('sLyrics').checked = s.lyrics; $('sHit').checked = s.hitSounds; $('sFx').checked = s.effects; $('sNoFail').checked = s.noFail;
+    $('sLyrOff').value = s.lyricOffset; $('oLyrOff').textContent = (s.lyricOffset > 0 ? '+' : '') + s.lyricOffset.toFixed(1) + ' s'; $('sLyrics').checked = s.lyrics; $('sHit').checked = s.hitSounds; $('sFx').checked = s.effects; $('sNoFail').checked = s.noFail;
     renderKeyBtns(); updateKeyHint();
   }
   function openSettings() { syncSettingsUI(); $('settings').classList.add('show'); }
@@ -1358,6 +1396,7 @@ const AN = (() => {
   $('sVol').addEventListener('input', e => { S.settings.volume = clamp(+e.target.value, 0, 100); applyVolume(); syncSettingsUI(); saveSettings(); });
   $('sHit').addEventListener('change', e => { S.settings.hitSounds = e.target.checked; saveSettings(); });
   $('sFx').addEventListener('change', e => { S.settings.effects = e.target.checked; saveSettings(); });
+  $('sLyrOff').addEventListener('input', e => { S.settings.lyricOffset = clamp(Math.round(+e.target.value * 10) / 10, -5, 5); syncSettingsUI(); saveSettings(); });
   $('sLyrics').addEventListener('change', e => { S.settings.lyrics = e.target.checked; saveSettings(); });
   $('sNoFail').addEventListener('change', e => { S.settings.noFail = e.target.checked; saveSettings(); });
   $('setClose').addEventListener('click', closeSettings);
@@ -1387,7 +1426,7 @@ const AN = (() => {
   $('pRestart').addEventListener('click', () => { $('pause').classList.remove('show'); startGame(S.lastDiff); });
   $('pQuit').addEventListener('click', quitToMenu);
   layout(); syncSettingsUI();
-  if (location.hash === '#debug') window.__bs = { S, press, songTime, startGame, finish, AN };
+  if (location.hash === '#debug') window.__bs = { S, alignLyrics, press, songTime, startGame, finish, AN };
 })();
 </script>
 </body>
